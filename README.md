@@ -17,7 +17,7 @@
 
 # GSQ-RCO model evaluation
 
-We use LightEval for GPQA-Diamond and AIME25, and the LiveCodeBench source runner for code generation on the `v6` subset. All three benchmarks send requests to a local OpenAI-compatible server. The examples use `inkling-2-mini` as the model name.
+We use LightEval for GPQA-Diamond and AIME25, the LiveCodeBench source runner for code generation on the `v6` subset, and mini-SWE-agent for [DeepSWE 1.1](#4-run-deepswe-11) and [Terminal-Bench 2.1](#5-run-terminal-bench-21). All benchmarks send requests to a local OpenAI-compatible server. The examples use `inkling-2-mini` as the model name.
 
 ## 1. Serve the model
 
@@ -388,3 +388,130 @@ Merge this into the existing Docker JSON configuration; do not overwrite runtime
 **Comparing benchmark scores.** DeepSWE scores depend on the agent harness, benchmark revision, inference configuration, and context-management policy. Only compare results directly when these settings match. For example, a result using mini-SWE-agent should not automatically be treated as equivalent to a published result obtained with Claude Code or another coding agent.
 
 References: [DeepSWE](https://github.com/datacurve-ai/deep-swe), [Pier](https://github.com/datacurve-ai/pier), [mini-SWE-agent](https://github.com/SWE-agent/mini-swe-agent), and [vLLM OpenAI-compatible serving](https://docs.vllm.ai/en/latest/serving/openai_compatible_server/).
+
+## 5. Run Terminal-Bench 2.1
+
+[Terminal-Bench 2.1](https://www.tbench.ai/news/terminal-bench-2-1) evaluates agents on 89 terminal tasks. We use [Harbor](https://docs.harborframework.com/jobs/run-a-job) with Docker and mini-SWE-agent. The commands below pin the dataset to [revision 6](https://hub.harborframework.com/orgs/terminal-bench/datasets/terminal-bench-2-1/6) with `@6` to reproduce the exact task set used in our runs.
+
+### Connect the agent to vLLM
+
+Start vLLM with tool calling enabled as in [Section 1](#1-serve-the-model). The following commands assume Bash, [uv](https://docs.astral.sh/uv/), and Docker Engine on the same Linux host as vLLM. Run them from one working directory in a separate terminal. Set `MODEL` to the exact `--served-model-name` and adjust port `8000` if needed. Use `EMPTY` only for an unauthenticated server.
+
+```bash
+docker info
+docker compose version
+docker system df
+BRIDGE_IP=$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}')
+export TB_API_BASE="http://${BRIDGE_IP}:8000/v1"
+export MODEL=inkling-2-mini
+export VLLM_API_KEY=EMPTY
+
+docker run --rm curlimages/curl -fsS \
+  -H "Authorization: Bearer $VLLM_API_KEY" "$TB_API_BASE/models"
+```
+
+Check that the response lists `$MODEL`. For an authenticated endpoint, supply the key through `VLLM_API_KEY` in your shell and omit the placeholder assignment above.
+
+Inside the task container, `127.0.0.1` points to the container itself. If the host can reach vLLM but the container cannot, check that vLLM listens on the Docker bridge address and the firewall allows access from the task network. A loopback-only server needs a bridge-bound forwarder like the one in Section 4. In that case, change `TB_API_BASE` to the forwarder's address and port. Recheck the gateway after restarting Docker.
+
+### Configure mini-SWE-agent
+
+Create `tb21.yaml` in your working directory. This example uses the Inkling sampling settings from Section 1.
+
+```yaml
+agent:
+  step_limit: 500
+model:
+  context_window: 256000
+  model_kwargs:
+    temperature: 1.0
+    top_p: 1.0
+    extra_body:
+      min_p: 0.0
+```
+
+Set `context_window` to the actual context limit served by vLLM, in tokens. Check `max_model_len` in the model listing or the vLLM startup log. For a different checkpoint, update the sampling parameters and use the matching tool-call and reasoning parsers in vLLM. The 500-step limit applies to each agent attempt. A task's time limit can end it earlier.
+
+### Run a smoke test and the full suite
+
+Define this Bash function once in the evaluation shell. It pins Harbor and the agent separately and selects OpenAI Chat Completions for the local server. Harbor installs the agent inside the task environment.
+
+```bash
+run_tb21() {
+  uvx --from 'harbor==0.25.0' harbor run \
+    -d terminal-bench/terminal-bench-2-1@6 \
+    --env docker \
+    --agent mini-swe-agent \
+    --ak version=3.1.0 \
+    --ak config_file="$PWD/tb21.yaml" \
+    --model "openai/$MODEL" \
+    --base-url "$TB_API_BASE" \
+    --api-key-name VLLM_API_KEY \
+    --api-format openai_chat_completions \
+    -k 1 --max-retries 0 "$@"
+}
+```
+
+Check the configuration, then run one task end to end.
+
+```bash
+run_tb21 -n 1 -i '*log-summary-date-ranges' --dry-run
+run_tb21 -n 1 -i '*log-summary-date-ranges'
+```
+
+The dry run checks task selection and configuration. The actual smoke test should show requests reaching vLLM, tool calls in the agent trajectory, and a verifier reward. A reward of `0` can be a valid failed solution. Investigate missing rewards or setup errors before starting the full run.
+
+```bash
+run_tb21 -n 16 --dry-run
+run_tb21 -n 16
+```
+
+Expect **89 trials**. We use `-n 16` for up to 16 concurrent trials per model, `-k 1` for one attempt per task, and `--max-retries 0` to disable automatic retries. Reduce `-n` if Docker pulls, CPU, RAM, or vLLM request queues become bottlenecks. The first run downloads task images and can take longer. Check available disk space before launching multiple jobs.
+
+### Inspect results and report accuracy
+
+Harbor writes each job to a separate directory under `jobs/`. Open the viewer or inspect the full run's directory directly. Keep the smoke test separate.
+
+```bash
+uvx --from 'harbor==0.25.0' harbor view jobs
+```
+
+For our single-attempt evaluation, report **100 × tasks with reward 1 / 89**. This check lists exceptions, keeps missing rewards in the denominator, and rejects duplicate tasks or an incomplete job. Set `JOB` to the full run's directory.
+
+```bash
+JOB='jobs/<job-name>'
+python3 - "$JOB" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+scores = {}
+for path in sorted(Path(sys.argv[1]).glob("*/result.json")):
+    trial = json.loads(path.read_text())
+    name = trial["config"]["task"]["name"]
+    if name in scores:
+        raise SystemExit(f"Duplicate task: {name}")
+    rewards = (trial.get("verifier_result") or {}).get("rewards") or {}
+    scores[name] = rewards.get("reward")
+    error = (trial.get("exception_info") or {}).get("exception_type")
+    if error or scores[name] is None:
+        print(name, error, "reward", scores[name])
+
+if len(scores) != 89:
+    raise SystemExit(f"Expected 89 distinct tasks, found {len(scores)}")
+passed = sum(value == 1 for value in scores.values())
+print(f"{passed}/89 passed ({passed / 89:.2%}), {list(scores.values()).count(None)} unscored")
+PY
+```
+
+- For **setup failures**, check `job.log` and the trial's `trial.log` for image pull errors, Docker subnet exhaustion, or an unreachable API. If the agent requests `model.context_window`, verify the YAML file and the path passed to `--ak config_file`.
+- For **timeouts**, check the agent trajectory and `verifier/test-stdout.txt`. A timed-out agent can still leave a passing solution. A verifier timeout with no reward leaves the task unscored.
+- To **check benchmark integrity**, review `agent/mini-swe-agent.trajectory.json` for use of published benchmark solutions, hidden tests, or grader modifications. Record the network policy and disclose any exclusions alongside the raw score.
+
+If a confirmed infrastructure issue prevented tasks from starting, fix it first, then select only those tasks in a separate job. Replace the two example names with the affected tasks.
+
+```bash
+run_tb21 -n 1 -i '*compile-compcert' -i '*sqlite-db-truncate'
+```
+
+Harbor matches the quoted patterns against namespaced task names. Check the selection with `--dry-run` before retrying. Keep one result per task, replace only the invalid attempts, and report the original score and the replacements. Keep `config.json`, `lock.json`, `tb21.yaml`, and the serving command with your results so others can reproduce the run.
